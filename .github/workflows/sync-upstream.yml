@@ -1,0 +1,46 @@
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"   # 每 6 小时，UTC 23 分
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: sync-upstream
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync from upstream
+        env:
+          UPSTREAM: https://github.com/misakano7545/workbuddy2api-panel.git
+        run: |
+          set -e
+          git config --global user.name "sync-bot"
+          git config --global user.email "sync-bot@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM" 2>/dev/null || true
+          if ! git fetch --force upstream '+refs/heads/*:refs/remotes/up/*' '+refs/tags/*:refs/tags/*'; then
+            echo "::warning::上游不可达（可能已删除或封禁），保留当前镜像不动"
+            exit 0
+          fi
+          git checkout main
+          if git merge -X theirs --no-edit refs/remotes/up/main; then
+            git push origin main
+          else
+            git merge --abort || true
+            echo "::warning::main 合并冲突，本次跳过 main（镜像其余部分照常同步）"
+          fi
+          for r in $(git for-each-ref --format='%(refname:short)' refs/remotes/up); do
+            b=${r#up/}
+            if [ "$b" = "main" ]; then continue; fi
+            git push --force origin "refs/remotes/$r:refs/heads/$b"
+          done
+          git push --force origin --tags
+          echo "同步完成：$(git rev-parse --short refs/remotes/up/main)"

@@ -21,26 +21,65 @@ jobs:
       - name: Sync from upstream
         env:
           UPSTREAM: https://github.com/misakano7545/workbuddy2api-panel.git
+          # 可选：带 workflow scope 的 PAT。有它就能完整镜像（含 .github/workflows），
+          # 没有也能跑，只是上游对 workflow 文件的改动会被跳过。
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           set -e
           git config --global user.name "sync-bot"
           git config --global user.email "sync-bot@users.noreply.github.com"
+
+          if [ -n "$SYNC_TOKEN" ]; then
+            echo "使用 SYNC_TOKEN 推送（可镜像 workflow 变更）"
+            git remote set-url origin "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          else
+            echo "未配置 SYNC_TOKEN，使用 GITHUB_TOKEN（无法推送 .github/workflows 变更）"
+          fi
+
           git remote add upstream "$UPSTREAM" 2>/dev/null || true
           if ! git fetch --force upstream '+refs/heads/*:refs/remotes/up/*' '+refs/tags/*:refs/tags/*'; then
             echo "::warning::上游不可达（可能已删除或封禁），保留当前镜像不动"
             exit 0
           fi
+
           git checkout main
-          if git merge -X theirs --no-edit refs/remotes/up/main; then
+          before=$(git rev-parse HEAD)
+          up=$(git rev-parse refs/remotes/up/main)
+
+          if [ "$before" = "$up" ] || git merge-base --is-ancestor "$up" "$before"; then
+            echo "main 已包含上游最新提交（$up），跳过合并"
+          elif git merge -X theirs --no-edit "$up"; then
+            # GITHUB_TOKEN 是 GitHub App 身份，没有 workflows 权限，push 任何
+            # .github/workflows/** 的改动都会被服务端拒绝：
+            #   refusing to allow a GitHub App to create or update workflow ... without `workflows` permission
+            # 缺 SYNC_TOKEN 时把 workflow 目录回滚成合并前的本仓库版本；
+            # binaries/autobot/docker-ghcr 本就是禁用状态，保留本地版本也能防止上游把 CI 重新打开。
+            if [ -z "$SYNC_TOKEN" ] && ! git diff --quiet "$before" -- .github/workflows; then
+              skipped=$(git diff --name-only "$before" -- .github/workflows | tr '\n' ' ')
+              echo "::warning::上游改动了 workflow（$skipped），已保留本仓库版本；配置 SYNC_TOKEN 可完整镜像"
+              git rm -r -q --ignore-unmatch .github/workflows
+              git checkout "$before" -- .github/workflows
+              git add -A .github/workflows
+              git commit --amend --no-edit
+            fi
             git push origin main
+            echo "main 已同步：$(git rev-parse --short HEAD)"
           else
             git merge --abort || true
             echo "::warning::main 合并冲突，本次跳过 main（镜像其余部分照常同步）"
           fi
+
+          # 分支镜像：单个分支被拒不应拖垮整次同步
           for r in $(git for-each-ref --format='%(refname:short)' refs/remotes/up); do
             b=${r#up/}
-            if [ "$b" = "main" ]; then continue; fi
-            git push --force origin "refs/remotes/$r:refs/heads/$b"
+            case "$b" in main|HEAD) continue ;; esac
+            if ! git push --force origin "refs/remotes/$r:refs/heads/$b"; then
+              echo "::warning::分支 $b 推送被拒（可能含 workflow 变更），已跳过"
+            fi
           done
-          git push --force origin --tags
+
+          if ! git push --force origin --tags; then
+            echo "::warning::部分 tag 推送被拒，已跳过"
+          fi
+
           echo "同步完成：$(git rev-parse --short refs/remotes/up/main)"
